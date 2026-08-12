@@ -1,0 +1,23 @@
+[package]
+name = "s3-blackhole"
+version = "0.1.0"
+edition = "2024"
+description = "A write-only S3 endpoint that measures and discards uploaded data"
+license = "MIT"
+rust-version = "1.85"
+
+[dependencies]
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
