@@ -40,7 +40,10 @@ the listener:
 curl -X POST http://127.0.0.1:9000/_s3_blackhole/reset
 ```
 
-Pass `--json` to print the final snapshot when the server receives Ctrl-C.
+On Ctrl-C (or `SIGTERM` on Unix), the server stops accepting connections and
+gives active requests up to 30 seconds to finish before it closes them. Change
+that limit with `--shutdown-timeout`; pass `--json` to print the final snapshot
+after shutdown.
 
 ## Supported write path
 
@@ -56,12 +59,20 @@ Pass `--json` to print the final snapshot when the server receives Ctrl-C.
 Other S3 operations return an S3-shaped `NotImplemented` response. Health is
 available at `/healthz`.
 
-`request_body_bytes` counts all decoded HTTP request-body bytes, including a
-multipart completion manifest. `object_bytes` counts only `PutObject` and
-`UploadPart` payloads. Responses are sent only after their request bodies have
-been consumed. `object_gib_per_second` uses the interval from the first object
-body starting until the last object body completes; health, statistics, reset,
-startup, and later idle time are excluded.
+`request_body_bytes` counts all HTTP-decoded request-body bytes, including a
+multipart completion manifest and any `aws-chunked` content-encoding framing.
+`object_bytes` counts only `PutObject` and `UploadPart` payloads; for a completed
+`aws-chunked` request it uses `x-amz-decoded-content-length`, so signing and
+trailer overhead does not inflate object throughput. An `aws-chunked` request
+with a missing, duplicate, or invalid decoded length is drained and rejected.
+Responses are sent only after their request bodies have been consumed.
+Management request bodies are drained but excluded from workload counters.
+
+A reset starts a new measurement generation. Requests that were already in
+flight are excluded even if they complete afterward. `object_gib_per_second`
+uses the interval from when the server starts receiving the first non-empty
+object body until the last included object body data is received; health,
+statistics, reset, startup, and later idle time are excluded.
 
 ## Benchmark interpretation
 

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A write-only S3 endpoint that measures and discards uploaded data"
 license = "MIT"
+repository = "https://github.com/nclack/s3-blackhole"
 rust-version = "1.85"
 
 [dependencies]
@@ -15,7 +16,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.6"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [profile.release]
 codegen-units = 1
