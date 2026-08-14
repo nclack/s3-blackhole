@@ -82,6 +82,9 @@ rest, and durability. On a single machine the client and server still compete
 for CPU and memory bandwidth; use separate machines or reserved CPU cores when
 that distinction matters.
 
+Dated, machine-specific ceiling measurements are recorded in
+[`BENCHMARKS.md`](BENCHMARKS.md).
+
 ## Security
 
 The server intentionally accepts unauthenticated data and discards it. It binds
