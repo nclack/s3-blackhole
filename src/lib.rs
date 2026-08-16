@@ -546,34 +546,39 @@ where
     B::Error: Display,
 {
     let mut bytes = 0_u64;
+    let expected_bytes = body.size_hint().exact();
     let receive_started_ns = elapsed_ns(started);
-    let mut first_byte_ns = None;
     let mut last_byte_ns = None;
     while let Some(frame) = body.frame().await {
         match frame {
             Ok(frame) => {
                 if let Some(data) = frame.data_ref() {
-                    if !data.is_empty() {
-                        let elapsed_ns = elapsed_ns(started);
-                        first_byte_ns.get_or_insert(receive_started_ns);
-                        last_byte_ns = Some(elapsed_ns);
+                    let data_bytes = data.len() as u64;
+                    bytes += data_bytes;
+                    if data_bytes > 0 && expected_bytes == Some(bytes) {
+                        last_byte_ns = Some(elapsed_ns(started));
                     }
-                    bytes = bytes.saturating_add(data.len() as u64);
                 }
             }
             Err(error) => {
+                if bytes > 0 && last_byte_ns.is_none() {
+                    last_byte_ns = Some(elapsed_ns(started));
+                }
                 return DrainResult {
                     bytes,
-                    first_byte_ns,
+                    first_byte_ns: (bytes > 0).then_some(receive_started_ns),
                     last_byte_ns,
                     error: Some(error.to_string()),
                 };
             }
         }
     }
+    if bytes > 0 && last_byte_ns.is_none() {
+        last_byte_ns = Some(elapsed_ns(started));
+    }
     DrainResult {
         bytes,
-        first_byte_ns,
+        first_byte_ns: (bytes > 0).then_some(receive_started_ns),
         last_byte_ns,
         error: None,
     }

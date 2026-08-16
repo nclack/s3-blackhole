@@ -18,7 +18,11 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{JoinError, JoinSet, LocalSet};
+
+const DEFAULT_HTTP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+const MINIMUM_HTTP_BUFFER_SIZE: usize = 8192;
+const LOOPBACK_RECEIVE_BUFFER_SIZE: usize = 128 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -34,6 +38,17 @@ struct Args {
     #[arg(long, default_value_t = 1024)]
     backlog: u32,
 
+    /// Maximum adaptive HTTP/1 connection buffer in bytes.
+    #[arg(long, default_value_t = DEFAULT_HTTP_BUFFER_SIZE)]
+    http_buffer_size: usize,
+
+    /// Kernel receive buffer in bytes; zero retains the OS default.
+    ///
+    /// Defaults to 128 KiB for macOS loopback listeners and the OS default
+    /// otherwise.
+    #[arg(long)]
+    socket_receive_buffer_size: Option<usize>,
+
     /// Suppress non-JSON diagnostic messages.
     #[arg(long)]
     quiet: bool,
@@ -47,14 +62,23 @@ struct Args {
     shutdown_timeout: u64,
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
+    LocalSet::new().run_until(run(args)).await
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let backlog = i32::try_from(args.backlog)
         .ok()
         .filter(|value| *value > 0)
         .ok_or("--backlog must be between 1 and 2147483647")?;
-    let listener = bind(args.listen, backlog)?;
+    if args.http_buffer_size < MINIMUM_HTTP_BUFFER_SIZE {
+        return Err("--http-buffer-size must be at least 8192".into());
+    }
+    let socket_receive_buffer_size =
+        effective_receive_buffer_size(args.listen, args.socket_receive_buffer_size);
+    let listener = bind(args.listen, backlog, socket_receive_buffer_size)?;
     let listen_address = listener.local_addr()?;
     let blackhole = Blackhole::new();
 
@@ -92,9 +116,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                 let handler_state = blackhole.clone();
                 let shutdown = shutdown_sender.subscribe();
-                connections.spawn(async move {
+                let http_buffer_size = args.http_buffer_size;
+                connections.spawn_local(async move {
                     let _connection = connection;
-                    serve_connection(stream, handler_state, shutdown).await
+                    serve_connection(stream, handler_state, shutdown, http_buffer_size).await
                 });
             }
             completed = connections.join_next(), if !connections.is_empty() => {
@@ -171,6 +196,7 @@ async fn serve_connection<I>(
     stream: I,
     blackhole: Blackhole,
     mut shutdown: watch::Receiver<bool>,
+    http_buffer_size: usize,
 ) -> Result<(), hyper::Error>
 where
     I: AsyncRead + AsyncWrite + Unpin,
@@ -180,9 +206,9 @@ where
         let blackhole = blackhole.clone();
         async move { blackhole.handle(request).await }
     });
-    let connection = http1::Builder::new()
-        .keep_alive(true)
-        .serve_connection(io, service);
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(true).max_buf_size(http_buffer_size);
+    let connection = builder.serve_connection(io, service);
     tokio::pin!(connection);
 
     tokio::select! {
@@ -207,6 +233,20 @@ fn report_connection_result(result: Result<Result<(), hyper::Error>, JoinError>,
     }
 }
 
+fn effective_receive_buffer_size(
+    listen_address: SocketAddr,
+    configured_size: Option<usize>,
+) -> Option<usize> {
+    match configured_size {
+        Some(0) => None,
+        Some(size) => Some(size),
+        None if cfg!(target_os = "macos") && listen_address.ip().is_loopback() => {
+            Some(LOOPBACK_RECEIVE_BUFFER_SIZE)
+        }
+        None => None,
+    }
+}
+
 #[cfg(unix)]
 async fn shutdown_signal() -> io::Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -221,13 +261,20 @@ async fn shutdown_signal() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-fn bind(address: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
+fn bind(
+    address: SocketAddr,
+    backlog: i32,
+    socket_receive_buffer_size: Option<usize>,
+) -> io::Result<TcpListener> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
     socket.set_reuse_address(true)?;
+    if let Some(size) = socket_receive_buffer_size {
+        socket.set_recv_buffer_size(size)?;
+    }
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     socket.listen(backlog)?;
@@ -237,7 +284,37 @@ fn bind(address: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn command_line_defaults_select_throughput_tuning() {
+        let args = Args::try_parse_from(["s3-blackhole"]).unwrap();
+
+        assert_eq!(args.http_buffer_size, DEFAULT_HTTP_BUFFER_SIZE);
+        assert_eq!(args.socket_receive_buffer_size, None);
+        assert_eq!(
+            effective_receive_buffer_size(args.listen, args.socket_receive_buffer_size),
+            cfg!(target_os = "macos").then_some(LOOPBACK_RECEIVE_BUFFER_SIZE),
+        );
+    }
+
+    #[test]
+    fn receive_buffer_defaults_are_listener_aware() {
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9000);
+
+        assert_eq!(
+            effective_receive_buffer_size(loopback, None),
+            cfg!(target_os = "macos").then_some(LOOPBACK_RECEIVE_BUFFER_SIZE),
+        );
+        assert_eq!(effective_receive_buffer_size(remote, None), None);
+        assert_eq!(effective_receive_buffer_size(loopback, Some(0)), None);
+        assert_eq!(
+            effective_receive_buffer_size(remote, Some(256 * 1024)),
+            Some(256 * 1024),
+        );
+    }
 
     #[test]
     fn active_connection_tracks_its_lifetime() {
@@ -260,7 +337,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(4096);
         let blackhole = Blackhole::new();
         let (shutdown_sender, shutdown) = watch::channel(false);
-        let connection = tokio::spawn(serve_connection(server, blackhole.clone(), shutdown));
+        let connection = tokio::spawn(serve_connection(
+            server,
+            blackhole.clone(),
+            shutdown,
+            DEFAULT_HTTP_BUFFER_SIZE,
+        ));
 
         client
             .write_all(

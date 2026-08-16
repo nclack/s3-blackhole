@@ -14,9 +14,17 @@ it for evaluating correctness or as a durability test.
 cargo run --release -- --listen 127.0.0.1:9000
 ```
 
-The default listen address is `127.0.0.1:9000`. Configure clients for path-style
-addressing, any region, and arbitrary credentials. Signed requests are accepted,
-but their signatures are not validated.
+The default listen address is `127.0.0.1:9000`. On macOS, loopback listeners
+request a 128 KiB kernel receive buffer, which is faster than receive-window
+autotuning for large local uploads on the benchmarked host. Other platforms and
+non-loopback listeners retain the operating system default. Pass
+`--socket-receive-buffer-size 0` to retain the OS default explicitly, or pass
+another byte count to tune a particular network. The adaptive HTTP/1 connection
+buffer defaults to 4 MiB and can be changed with `--http-buffer-size`.
+
+Configure clients for path-style addressing, any region, and arbitrary
+credentials. Signed requests are accepted, but their signatures are not
+validated.
 
 For example, a client might use the endpoint with:
 

@@ -4,6 +4,39 @@ These results characterize particular machines and workloads. They are not a
 portable performance guarantee. Add new dated sections rather than replacing
 old results so changes in the program, toolchain, and host remain visible.
 
+## 2026-08-16: optimized receive path
+
+The receive path was tuned against the same Apple M4 Pro host and multipart
+shape recorded below. The changes use a current-thread local task scheduler,
+raise Hyper's adaptive HTTP/1 buffer ceiling to 4 MiB, request a 128 KiB kernel
+receive buffer for macOS loopback listeners, and avoid reading the monotonic
+clock for every body frame. Other platforms and non-loopback listeners retain
+the operating system's receive buffer default unless explicitly configured.
+
+A same-time interleaved comparison used the original `1a437a8` binary and the
+optimized worktree. Each run sent 8 GiB as 16 objects with 50 MiB parts over two
+persistent connections:
+
+| Binary | Runs | Median GiB/s | Observed GiB/s |
+| --- | ---: | ---: | ---: |
+| Original | 4 | 1.890 | 1.853–1.941 |
+| Optimized | 4 | 2.024 | 2.002–2.063 |
+
+The optimized median is **7.1% higher**, and every optimized run exceeded every
+original run. On the exact 16 GiB workload, optimized runs typically sustained
+approximately 2.0 GiB/s. The observed range varied with host load; repeated
+runs ranged from 1.93 to 2.10 GiB/s, and a continuous 64 GiB run sustained
+2.012 GiB/s. All measured bodies were counted exactly and completed without
+read errors.
+
+The individual tuning experiments used rotating/interleaved order to limit
+drift. Removing per-frame clock reads improved the median by about 1.6%; the
+larger HTTP buffer improved it by about 1.8%; and the loopback receive-buffer
+tuning improved exact-workload runs by about 4%. These changes interact, so
+their individual percentages should not be added. Fat LTO, panic-abort builds,
+native CPU code generation, and larger kernel receive buffers did not produce a
+repeatable improvement and were not retained.
+
 ## 2026-08-14: Apple M4 Pro localhost ceiling
 
 On this host, the release binary sustained approximately **1.8–1.9 GiB/s**
@@ -65,12 +98,17 @@ Higher-latency networks and clients doing more work may require a larger pool.
 
 ### Method
 
-The one-off benchmark client was a native Rust TCP program with one worker per
-connection. Each worker allocated and touched a 50 MiB payload buffer before
-timing began, reused its connection, wrote a `Content-Length` request body, and
-waited for the complete `200 OK` response before taking another part. Timing
-started after all buffers and connections were ready and ended after every part
-response arrived.
+The benchmark client is [`examples/ceiling_client.rs`](examples/ceiling_client.rs),
+a native Rust TCP program with one worker per connection. Each worker allocates
+and touches a 50 MiB payload buffer before timing begins, reuses its connection,
+writes a `Content-Length` request body, and waits for the complete `200 OK`
+response before taking another part. Timing starts after all buffers and
+connections are ready and ends after every part response arrives. Run the
+recorded workload against a release server on port 9000 with:
+
+```console
+cargo run --release --example ceiling_client -- 127.0.0.1:9000 2 16 1024 50
+```
 
 The requests were unsigned, unencrypted, and did not use `aws-chunked`
 encoding. The measured phase contained only `UploadPart` requests; multipart
