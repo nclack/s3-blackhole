@@ -26,6 +26,13 @@ const DEFAULT_HTTP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const MINIMUM_HTTP_BUFFER_SIZE: usize = 8192;
 const LOOPBACK_RECEIVE_BUFFER_SIZE: usize = 128 * 1024;
 
+/// Accept threads used when --shards is not given.
+///
+/// Four threads already reach the wire on a 200 Gbit/s link, so a larger
+/// default buys nothing there and costs a client sharing the machine the cores
+/// it needs to send.
+const DEFAULT_SHARDS: usize = 4;
+
 #[derive(Debug, Parser)]
 #[command(
     version,
@@ -41,7 +48,8 @@ struct Args {
     ///
     /// The kernel sends each connection to one thread and keeps it there, so a
     /// single connection is served by one core for its whole life. Defaults to
-    /// the number of cores available to the process.
+    /// DEFAULT_SHARDS, or the core count when that is smaller. Raise it only
+    /// after measuring a faster network.
     #[arg(long)]
     shards: Option<usize>,
 
@@ -129,7 +137,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let shards = match args.shards {
         Some(0) => return Err("--shards must be at least 1".into()),
         Some(shards) => shards,
-        None => thread::available_parallelism().map_or(1, Into::into),
+        None => thread::available_parallelism()
+            .map_or(1, Into::into)
+            .min(DEFAULT_SHARDS),
     };
     let blackhole = Blackhole::with_settings(Settings {
         shards,

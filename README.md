@@ -43,8 +43,8 @@ AWS_ACCESS_KEY_ID=blackhole AWS_SECRET_ACCESS_KEY=blackhole \
 ## Connection handling
 
 `--shards` sets how many accept threads run, each with its own listening socket
-and its own counters. It defaults to the number of cores available to the
-process. Every thread binds the same address with `SO_REUSEPORT`, so the kernel
+and its own counters. It defaults to four, or the core count when that is
+smaller. Every thread binds the same address with `SO_REUSEPORT`, so the kernel
 picks a thread for each new connection and keeps that connection there for its
 whole life.
 
@@ -64,6 +64,19 @@ cargo run --release -- --listen 0.0.0.0:9000 --listen 0.0.0.0:9001
 A client handed the whole set has to spread its connections the way it would
 across a pool of storage endpoints, rather than being given one address and
 never having to choose.
+
+### Choosing a shard count
+
+Four threads saturate a 200 Gbit/s link, so the default is enough for every
+network measured so far. Raise it only after measuring that the wire is faster
+than four threads can fill.
+
+Do not raise it when the server shares a machine with the client. Each accept
+thread takes a core the client could be sending from, and a client that opens
+only a few dozen connections leaves most of the threads idle while still paying
+for them. On a 64-core node with both on it, 64 threads ran 18% slower than
+four and 23% slower than two. Across two nodes, where the server owns its cores, anything from two
+threads up performed the same.
 
 ## Imitating a real server
 

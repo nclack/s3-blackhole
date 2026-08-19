@@ -4,6 +4,63 @@ These results characterize particular machines and workloads. They are not a
 portable performance guarantee. Add new dated sections rather than replacing
 old results so changes in the program, toolchain, and host remain visible.
 
+## 2026-08-19: shard count when the server shares the client's machine
+
+The measurement in the next section held the server and client on separate
+nodes. A sink is often run beside the thing it measures instead, and there the
+old default of one thread per core is harmful. The default was changed to four
+accept threads for this reason.
+
+### Host and workload
+
+- Same cluster and `cpu` partition, AMD Turin, 64 cores per allocation
+- Client is a `chucky` benchmark using the AWS CRT S3 client, writing 37.5 GiB
+  as 2 MiB chunks with no compression, `--s3-throughput-gbps 10`
+- The client opens 26 connections in this scenario and holds that number at
+  every shard count
+- Co-located runs reach the server over loopback; two-node runs cross the
+  network
+
+### Server and client on one node
+
+Shard sweep, three repeats, medians of client-measured GiB/s:
+
+| Shards | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GiB/s | 6.14 | **7.01** | 6.56 | 6.45 | 5.48 | 5.43 | 5.37 |
+
+Throughput peaks at two threads and falls to a floor from sixteen on. Sixty-four
+threads, the old default on this node, is 18% below four and 23% below two.
+
+Interleaved five-repeat comparison against the previous release, medians:
+
+| Server | GiB/s | Wall | Sink stage |
+| --- | ---: | ---: | ---: |
+| `4dbcc7d`, single-threaded | 6.58 | 5.70 s | 3116 ms |
+| `793ab5b`, 64 shards | 5.35 | 7.01 s | 4284 ms |
+| `793ab5b`, `--shards 2` | 7.08 | 5.30 s | 2675 ms |
+
+At its old default the sharded server was slower for this client than the
+single-threaded server it replaced. Given a small shard count it is faster.
+
+### The same client across two nodes
+
+One repeat per point, server alone on its own node:
+
+| Shards | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GiB/s | 6.63 | 7.84 | 8.15 | 7.83 | 8.09 | 8.04 | 7.90 |
+
+There is no falloff. Everything from two threads up is the same to within the
+spread of a single run, and `4dbcc7d` on the same path gave 6.22. So the cost is
+not in the receive path: it is the accept threads taking cores away from the
+client. A co-located run cannot tell a server change from a scheduling change,
+which is worth remembering before reading one as the other.
+
+Note that this client is far below the wire either way. It reaches 8 GiB/s
+against a server that measures 22.6 GiB/s with `ceiling_client`, because it
+waits for each write to be acknowledged before starting the next.
+
 ## 2026-08-19: one accept thread per core on a Linux cluster
 
 The receive path was rebuilt to accept on many threads instead of one, and
@@ -57,9 +114,9 @@ pool of persistent HTTP/1.1 connections. Client-measured GiB/s:
 | 256 | 7.14 | 13.31 | 20.51 | 19.73 | 20.16 | 20.11 | 20.23 |
 
 Two accept threads roughly double the single-threaded result. Four reach the
-wire, and more make no further difference, so on this network the default of one
-thread per core is well past what is needed. A one-thread server is the only
-configuration that cannot get there.
+wire, and more make no further difference, so on this network one thread per
+core is well past what is needed. A one-thread server is the only configuration
+that cannot get there. This is what set the default at four.
 
 The shape across connections is the point of the change. Throughput rises
 steeply to 16 or 32 connections and is flat after that, because the kernel keeps
