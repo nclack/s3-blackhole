@@ -4,6 +4,124 @@ These results characterize particular machines and workloads. They are not a
 portable performance guarantee. Add new dated sections rather than replacing
 old results so changes in the program, toolchain, and host remain visible.
 
+## 2026-08-19: one accept thread per core on a Linux cluster
+
+The receive path was rebuilt to accept on many threads instead of one, and
+measured between two nodes over a real network rather than over loopback. On
+this path the server now runs at the speed of the wire.
+
+### Host and build
+
+- CoreWeave Slurm cluster (CZ Biohub Reef), `cpu` partition, two nodes held
+  exclusively
+- 192 cores and 1.5 TiB memory per node, AMD Turin
+- Server and client on separate nodes; TCP congestion control `bbr`
+- `net.ipv4.tcp_rmem` maximum 512 MiB, receive-window autotuning left on
+- Rust 1.96.0, `cargo build --release --locked`
+
+### Reference ladder
+
+Three numbers bound the result. Each was measured on the same node pair.
+
+| Measurement | Gbit/s | GiB/s |
+| --- | ---: | ---: |
+| `iperf3` raw TCP, 1 stream | 67.0 | 7.8 |
+| `iperf3` raw TCP, 8 to 64 streams | 180 to 197 | 21.0 to 22.9 |
+| `s3-blackhole` before this change, best pool | 69.7 | 8.11 |
+| `s3-blackhole` after this change, best pool | 194.4 | 22.63 |
+
+The single-threaded server reached 8.11 GiB/s no matter how many connections
+the client opened, which is one TCP stream's worth of receive. It was limited
+by its one thread, not by the network. The sharded server reaches 22.63 GiB/s,
+which is 99% of the 22.9 GiB/s raw TCP ceiling, so the remaining cost of HTTP
+parsing and byte counting is not measurable on this path.
+
+Note that the interface reports a 10 Gbit/s link speed. That figure is
+meaningless inside this container; the measured path carries 197 Gbit/s.
+
+### Accept threads and connection count
+
+Each run sent 64 GiB as 64 objects of 1 GiB with 16 MiB parts, over a fixed
+pool of persistent HTTP/1.1 connections. Client-measured GiB/s:
+
+| Connections | 1 shard | 2 | 4 | 8 | 16 | 32 | 96 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5.84 | 5.59 | 5.55 | 6.21 | 6.06 | 5.72 | 5.58 |
+| 2 | 4.82 | 5.74 | 4.71 | 6.01 | 6.61 | 5.78 | 5.76 |
+| 4 | 6.42 | 8.53 | 8.98 | 9.39 | 10.04 | 9.34 | 9.44 |
+| 8 | 8.09 | 12.88 | 13.31 | 16.16 | 15.15 | 17.83 | 17.08 |
+| 16 | 8.11 | 14.96 | 20.01 | 20.37 | 21.99 | 22.43 | 22.55 |
+| 32 | 8.08 | 15.24 | **22.44** | **22.59** | 22.44 | **22.63** | 22.62 |
+| 64 | 7.88 | 14.85 | 22.01 | 22.31 | 22.29 | 22.29 | 22.38 |
+| 128 | 7.49 | 14.28 | 21.07 | 21.63 | 21.69 | 21.66 | 21.86 |
+| 256 | 7.14 | 13.31 | 20.51 | 19.73 | 20.16 | 20.11 | 20.23 |
+
+Two accept threads roughly double the single-threaded result. Four reach the
+wire, and more make no further difference, so on this network the default of one
+thread per core is well past what is needed. A one-thread server is the only
+configuration that cannot get there.
+
+The shape across connections is the point of the change. Throughput rises
+steeply to 16 or 32 connections and is flat after that, because the kernel keeps
+each connection on the thread that first accepted it and one thread cannot
+exceed one stream's rate. That matches a real cluster, where a connection is
+served start to finish by one protocol server. The old single-threaded
+measurements said the opposite, that two or three connections were best and
+larger pools always hurt, which would have pushed a client toward exactly the
+wrong connection pool for real storage.
+
+The falloff past 128 connections is at least partly the client: the server's own
+receive-interval rate stayed near 21.7 GiB/s while the client reported 20.2, and
+`shard_object_bytes` showed the load evenly spread with no shard above 4% of the
+total. Treat large-pool numbers as a client limit until measured otherwise.
+
+### Response timing model
+
+Holding responses back makes the sink behave like storage that acknowledges a
+part only once the data is safe. 32 accept threads, 32 GiB per run, 16 MiB
+parts:
+
+| Per-connection cap | Added delay | 4 conns | 16 | 64 | 256 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| none | none | 9.34 | 22.43 | 22.29 | 20.11 |
+| 5 GB/s | none | 9.67 | 22.06 | 21.84 | 18.97 |
+| 5 GB/s | 20 ms | 2.28 | 8.76 | 20.75 | 18.83 |
+| 1 GB/s | none | 3.49 | 13.88 | 21.82 | 18.93 |
+
+A 20 ms acknowledge delay costs a four-connection client three quarters of its
+throughput and still costs a sixteen-connection client more than half, while a
+sixty-four-connection client barely notices. That gap is invisible against a
+sink that answers instantly, and it is the main thing this model is for: it
+shows how many uploads a client must keep in flight before acknowledge latency
+stops mattering.
+
+The 1 GB/s cap is accurate. Four connections gave 3.49 GiB/s, or 0.94 GB/s per
+connection. The 5 GB/s cap does not bind at four connections because the
+client's own request round trips already hold it below that rate.
+
+### Method note: check the shard count
+
+An earlier sweep produced results that were quietly wrong. Killing the server
+between configurations left the old process alive briefly, and because every
+accept thread binds with `SO_REUSEPORT`, a new server on the same port shared
+that port with the old one and the client's connections were split between
+them. Nothing failed and no error appeared; only the server-side counters
+disagreed with the client.
+
+Give every configuration its own port, and assert that the length of
+`shard_object_bytes` equals the requested shard count before trusting a run.
+The numbers above were taken that way, and the server's byte count and receive
+rate agreed with the client's to within 1%, with no body read errors.
+
+### Not retained
+
+Reducing per-request allocations was not attempted. At 16 MiB parts and
+22.6 GiB/s the server handles about 1,450 requests per second, so the request
+id, path, and ETag formatting are far too small to measure. Discarding bodies
+without copying them to userspace, with `splice` or io_uring, was also not
+attempted: the server already runs at 99% of the raw TCP rate, so there is
+nothing left on this path to recover.
+
 ## 2026-08-16: optimized receive path
 
 The receive path was tuned against the same Apple M4 Pro host and multipart

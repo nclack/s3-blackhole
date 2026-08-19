@@ -23,21 +23,68 @@ use serde::Serialize;
 /// In-memory body type used for the service's small synthetic responses.
 pub type ResponseBody = Full<Bytes>;
 
+/// How closely the sink imitates a real server's response timing.
+///
+/// A pure sink answers as soon as it has read the body, which hides the cost
+/// of a client that does not keep enough uploads in flight. A real object
+/// store answers a part only once the data is safe, so its acknowledgements
+/// are both delayed and rate limited.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResponseTiming {
+    /// Fixed delay added to every S3 response.
+    pub fixed_delay: Duration,
+    /// Bytes per second each connection is allowed to acknowledge.
+    pub connection_bytes_per_second: Option<u64>,
+}
+
+/// Startup settings for a [`Blackhole`].
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// Number of independent counter shards, normally one per accept thread.
+    pub shards: usize,
+    /// Response timing model.
+    pub timing: ResponseTiming,
+    /// Connections served at once before further ones are told to slow down.
+    pub max_connections: Option<u64>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            shards: 1,
+            timing: ResponseTiming::default(),
+            max_connections: None,
+        }
+    }
+}
+
 /// Shared S3 request handler and statistics collector.
+///
+/// Each clone carries a shard index. Counters live in per-shard cache lines so
+/// that accept threads never write to the same line, and are summed when a
+/// snapshot is taken.
 #[derive(Clone)]
 pub struct Blackhole {
     counters: Arc<Counters>,
+    shard: usize,
 }
 
 struct Counters {
     started: Instant,
+    generation: AtomicU64,
+    active_connections: AtomicU64,
+    shards: Vec<Shard>,
+    settings: Settings,
+}
+
+#[repr(align(64))]
+struct Shard {
     next_request_id: AtomicU64,
     statistics: Mutex<Statistics>,
 }
 
 #[derive(Default)]
 struct Statistics {
-    generation: u64,
     connections_accepted: u64,
     connections_active: u64,
     requests: u64,
@@ -51,6 +98,7 @@ struct Statistics {
     body_read_errors: u64,
     request_body_bytes: u64,
     object_bytes: u64,
+    connections_rejected: u64,
     first_object_byte_ns: Option<u64>,
     last_object_byte_ns: Option<u64>,
 }
@@ -90,6 +138,10 @@ pub struct Snapshot {
     pub object_receive_seconds: f64,
     /// Object throughput over the active receive interval, in GiB/s.
     pub object_gib_per_second: f64,
+    /// Connections told to slow down because the connection limit was reached.
+    pub connections_rejected: u64,
+    /// Object bytes per counter shard, for spotting an unbalanced accept load.
+    pub shard_object_bytes: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,88 +165,143 @@ impl Default for Blackhole {
 }
 
 impl Blackhole {
-    /// Create an empty statistics collector and request handler.
+    /// Create a single-shard collector with a pure-sink response timing.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_settings(Settings::default())
+    }
+
+    /// Create a collector sized and timed by `settings`.
+    #[must_use]
+    pub fn with_settings(settings: Settings) -> Self {
+        let shard_count = settings.shards.max(1);
+        let shards = (0..shard_count)
+            .map(|index| Shard {
+                next_request_id: AtomicU64::new(request_id_base(index)),
+                statistics: Mutex::new(Statistics::default()),
+            })
+            .collect();
         Self {
             counters: Arc::new(Counters {
                 started: Instant::now(),
-                next_request_id: AtomicU64::new(1),
-                statistics: Mutex::new(Statistics::default()),
+                generation: AtomicU64::new(0),
+                active_connections: AtomicU64::new(0),
+                shards,
+                settings,
             }),
+            shard: 0,
         }
     }
 
-    /// Record an accepted connection.
-    pub fn connection_opened(&self) {
+    /// Return a handle whose counters live in the given shard.
+    ///
+    /// Give each accept thread its own shard so their counter writes never
+    /// share a cache line.
+    #[must_use]
+    pub fn shard(&self, index: usize) -> Self {
+        Self {
+            counters: Arc::clone(&self.counters),
+            shard: index % self.counters.shards.len(),
+        }
+    }
+
+    /// Number of counter shards.
+    #[must_use]
+    pub fn shards(&self) -> usize {
+        self.counters.shards.len()
+    }
+
+    /// Record an accepted connection, reporting whether it exceeds the limit.
+    ///
+    /// A connection over the limit is still served, but every request on it is
+    /// answered with `SlowDown` so a client exercises its retry path.
+    #[must_use]
+    pub fn connection_opened(&self) -> Admission {
+        let active = self
+            .counters
+            .active_connections
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
         let mut statistics = self.statistics();
         statistics.connections_accepted = statistics.connections_accepted.saturating_add(1);
         statistics.connections_active = statistics.connections_active.saturating_add(1);
+        match self.counters.settings.max_connections {
+            Some(limit) if active > limit => {
+                statistics.connections_rejected = statistics.connections_rejected.saturating_add(1);
+                Admission::SlowDown
+            }
+            _ => Admission::Accepted,
+        }
     }
 
     /// Record that an accepted connection has closed.
     pub fn connection_closed(&self) {
+        self.counters
+            .active_connections
+            .fetch_sub(1, Ordering::Relaxed);
         let mut statistics = self.statistics();
         statistics.connections_active = statistics.connections_active.saturating_sub(1);
     }
 
-    /// Return a coherent snapshot of the current counters.
+    /// Return a snapshot of the current counters, summed over every shard.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let statistics = self.statistics();
+        let mut total = Statistics::default();
+        let mut shard_object_bytes = Vec::with_capacity(self.counters.shards.len());
+        for shard in &self.counters.shards {
+            let statistics = lock(&shard.statistics);
+            shard_object_bytes.push(statistics.object_bytes);
+            total.add(&statistics);
+        }
+
         let uptime_seconds = self.counters.started.elapsed().as_secs_f64();
-        let object_receive_seconds = match (
-            statistics.first_object_byte_ns,
-            statistics.last_object_byte_ns,
-        ) {
+        let object_receive_seconds = match (total.first_object_byte_ns, total.last_object_byte_ns) {
             (Some(first), Some(last)) => {
                 Duration::from_nanos(last.saturating_sub(first)).as_secs_f64()
             }
             _ => 0.0,
         };
         let object_gib_per_second = if object_receive_seconds > 0.0 {
-            bytes_as_gib(statistics.object_bytes) / object_receive_seconds
+            bytes_as_gib(total.object_bytes) / object_receive_seconds
         } else {
             0.0
         };
 
         Snapshot {
             uptime_seconds,
-            connections_accepted: statistics.connections_accepted,
-            connections_active: statistics.connections_active,
-            requests: statistics.requests,
-            put_object_requests: statistics.put_object_requests,
-            create_multipart_requests: statistics.create_multipart_requests,
-            upload_part_requests: statistics.upload_part_requests,
-            complete_multipart_requests: statistics.complete_multipart_requests,
-            abort_multipart_requests: statistics.abort_multipart_requests,
-            head_requests: statistics.head_requests,
-            unsupported_requests: statistics.unsupported_requests,
-            body_read_errors: statistics.body_read_errors,
-            request_body_bytes: statistics.request_body_bytes,
-            object_bytes: statistics.object_bytes,
+            connections_accepted: total.connections_accepted,
+            connections_active: total.connections_active,
+            requests: total.requests,
+            put_object_requests: total.put_object_requests,
+            create_multipart_requests: total.create_multipart_requests,
+            upload_part_requests: total.upload_part_requests,
+            complete_multipart_requests: total.complete_multipart_requests,
+            abort_multipart_requests: total.abort_multipart_requests,
+            head_requests: total.head_requests,
+            unsupported_requests: total.unsupported_requests,
+            body_read_errors: total.body_read_errors,
+            request_body_bytes: total.request_body_bytes,
+            object_bytes: total.object_bytes,
             object_receive_seconds,
             object_gib_per_second,
+            connections_rejected: total.connections_rejected,
+            shard_object_bytes,
         }
     }
 
     /// Reset workload counters without restarting the listener.
     pub fn reset(&self) {
-        let mut statistics = self.statistics();
-        statistics.generation = statistics.generation.wrapping_add(1);
-        statistics.requests = 0;
-        statistics.put_object_requests = 0;
-        statistics.create_multipart_requests = 0;
-        statistics.upload_part_requests = 0;
-        statistics.complete_multipart_requests = 0;
-        statistics.abort_multipart_requests = 0;
-        statistics.head_requests = 0;
-        statistics.unsupported_requests = 0;
-        statistics.body_read_errors = 0;
-        statistics.request_body_bytes = 0;
-        statistics.object_bytes = 0;
-        statistics.first_object_byte_ns = None;
-        statistics.last_object_byte_ns = None;
+        self.counters.generation.fetch_add(1, Ordering::SeqCst);
+        for shard in &self.counters.shards {
+            let mut statistics = lock(&shard.statistics);
+            let connections_accepted = statistics.connections_accepted;
+            let connections_active = statistics.connections_active;
+            *statistics = Statistics {
+                connections_accepted,
+                connections_active,
+                ..Statistics::default()
+            };
+        }
     }
 
     /// Drain and answer one management or S3 request.
@@ -208,20 +315,45 @@ impl Blackhole {
         B: Body<Data = Bytes> + Unpin,
         B::Error: Display,
     {
+        self.respond(request, Admission::Accepted).await
+    }
+
+    async fn respond<B>(
+        &self,
+        request: Request<B>,
+        admission: Admission,
+    ) -> Result<Response<ResponseBody>, Infallible>
+    where
+        B: Body<Data = Bytes> + Unpin,
+        B::Error: Display,
+    {
         let (parts, body) = request.into_parts();
         let operation = classify(&parts.method, &parts.uri, &parts.headers);
         let path = parts.uri.path().to_owned();
         let object_length = object_length(operation, &parts.headers);
-        let request_number = self
-            .counters
+        let request_number = self.counters.shards[self.shard]
             .next_request_id
             .fetch_add(1, Ordering::Relaxed);
         let request_id = format!("{request_number:016x}");
-        let generation = (!operation.is_management()).then(|| self.begin_request(operation));
+        // A connection over the limit is drained but excluded from the workload
+        // counters, because the client is being told to send those bytes again.
+        let counted = !operation.is_management() && admission == Admission::Accepted;
+        let generation = counted.then(|| self.begin_request(operation));
         let drained = drain(body, self.counters.started).await;
 
         if let Some(generation) = generation {
             self.finish_request(generation, operation, &drained, object_length);
+        }
+        if !operation.is_management() {
+            self.wait_for_acknowledgement(&drained).await;
+        }
+        if admission == Admission::SlowDown {
+            return Ok(s3_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SlowDown",
+                "too many connections are open; reduce the connection count and retry",
+                &request_id,
+            ));
         }
 
         if let Some(message) = drained.error {
@@ -242,6 +374,23 @@ impl Blackhole {
         }
 
         Ok(self.operation_response(operation, &path, &request_id))
+    }
+
+    /// Hold the response back so acknowledgements look like a real server's.
+    ///
+    /// A real object store answers a part only once the data is safe, so it
+    /// both adds latency and caps how fast one connection can be answered.
+    async fn wait_for_acknowledgement(&self, drained: &DrainResult) {
+        let timing = &self.counters.settings.timing;
+        let mut delay = timing.fixed_delay;
+        if let Some(rate) = timing.connection_bytes_per_second.filter(|rate| *rate > 0) {
+            #[allow(clippy::cast_precision_loss)]
+            let budget = Duration::from_secs_f64(drained.bytes as f64 / rate as f64);
+            delay += budget.saturating_sub(drained.receive_duration());
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     fn operation_response(
@@ -345,6 +494,7 @@ impl Blackhole {
     }
 
     fn begin_request(&self, operation: Operation) -> u64 {
+        let generation = self.counters.generation.load(Ordering::SeqCst);
         let mut statistics = self.statistics();
         statistics.requests = statistics.requests.saturating_add(1);
         let counter = match operation {
@@ -358,7 +508,7 @@ impl Blackhole {
             Operation::Health | Operation::Stats | Operation::ResetStats => unreachable!(),
         };
         *counter = counter.saturating_add(1);
-        statistics.generation
+        generation
     }
 
     fn finish_request(
@@ -368,10 +518,10 @@ impl Blackhole {
         drained: &DrainResult,
         object_length: ObjectLength,
     ) {
-        let mut statistics = self.statistics();
-        if statistics.generation != generation {
+        if self.counters.generation.load(Ordering::SeqCst) != generation {
             return;
         }
+        let mut statistics = self.statistics();
 
         statistics.request_body_bytes = statistics.request_body_bytes.saturating_add(drained.bytes);
         if drained.error.is_some() {
@@ -408,10 +558,119 @@ impl Blackhole {
     }
 
     fn statistics(&self) -> MutexGuard<'_, Statistics> {
-        self.counters
-            .statistics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.counters.shards[self.shard].statistics)
+    }
+}
+
+/// One accepted connection, holding the state that is per-connection.
+///
+/// Dropping this records the connection as closed.
+pub struct Connection {
+    blackhole: Blackhole,
+    admission: Admission,
+    requests: AtomicU64,
+    max_requests: Option<u64>,
+}
+
+impl Blackhole {
+    /// Register a newly accepted connection.
+    #[must_use]
+    pub fn accept_connection(&self, max_requests: Option<u64>) -> Connection {
+        let admission = self.connection_opened();
+        Connection {
+            blackhole: self.clone(),
+            admission,
+            requests: AtomicU64::new(0),
+            max_requests,
+        }
+    }
+}
+
+impl Connection {
+    /// Drain and answer one request on this connection.
+    ///
+    /// # Errors
+    ///
+    /// This handler is infallible.
+    pub async fn handle<B>(&self, request: Request<B>) -> Result<Response<ResponseBody>, Infallible>
+    where
+        B: Body<Data = Bytes> + Unpin,
+        B::Error: Display,
+    {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.blackhole.respond(request, self.admission).await
+    }
+
+    /// Whether the server should stop reusing this connection.
+    ///
+    /// Real servers retire connections, so a client has to reconnect during a
+    /// long run rather than holding one connection open forever.
+    #[must_use]
+    pub fn is_exhausted(&self) -> bool {
+        self.max_requests
+            .is_some_and(|limit| self.requests.load(Ordering::Relaxed) >= limit)
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.blackhole.connection_closed();
+    }
+}
+
+/// Whether a newly accepted connection is within the connection limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admission {
+    /// Serve the connection normally.
+    Accepted,
+    /// Answer every request on this connection with `SlowDown`.
+    SlowDown,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Request ids stay unique across shards by giving each shard its own range.
+const fn request_id_base(shard: usize) -> u64 {
+    ((shard as u64) << 48) | 1
+}
+
+impl Statistics {
+    fn add(&mut self, other: &Self) {
+        self.connections_accepted += other.connections_accepted;
+        self.connections_active += other.connections_active;
+        self.requests += other.requests;
+        self.put_object_requests += other.put_object_requests;
+        self.create_multipart_requests += other.create_multipart_requests;
+        self.upload_part_requests += other.upload_part_requests;
+        self.complete_multipart_requests += other.complete_multipart_requests;
+        self.abort_multipart_requests += other.abort_multipart_requests;
+        self.head_requests += other.head_requests;
+        self.unsupported_requests += other.unsupported_requests;
+        self.body_read_errors += other.body_read_errors;
+        self.request_body_bytes += other.request_body_bytes;
+        self.object_bytes += other.object_bytes;
+        self.connections_rejected += other.connections_rejected;
+        self.first_object_byte_ns = merge(
+            self.first_object_byte_ns,
+            other.first_object_byte_ns,
+            u64::min,
+        );
+        self.last_object_byte_ns = merge(
+            self.last_object_byte_ns,
+            other.last_object_byte_ns,
+            u64::max,
+        );
+    }
+}
+
+fn merge(current: Option<u64>, incoming: Option<u64>, pick: fn(u64, u64) -> u64) -> Option<u64> {
+    match (current, incoming) {
+        (Some(current), Some(incoming)) => Some(pick(current, incoming)),
+        (value, None) | (None, value) => value,
     }
 }
 
@@ -538,6 +797,15 @@ struct DrainResult {
     first_byte_ns: Option<u64>,
     last_byte_ns: Option<u64>,
     error: Option<String>,
+}
+
+impl DrainResult {
+    fn receive_duration(&self) -> Duration {
+        match (self.first_byte_ns, self.last_byte_ns) {
+            (Some(first), Some(last)) => Duration::from_nanos(last.saturating_sub(first)),
+            _ => Duration::ZERO,
+        }
+    }
 }
 
 async fn drain<B>(mut body: B, started: Instant) -> DrainResult
@@ -1265,5 +1533,165 @@ mod tests {
             xml_escape("nul:\0 noncharacter:\u{FFFF} tab:\t"),
             "nul:\u{FFFD} noncharacter:\u{FFFD} tab:\t"
         );
+    }
+
+    fn upload_part(body: &'static str) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/bench/object?partNumber=1&uploadId=u")
+            .body(Full::new(Bytes::from_static(body.as_bytes())))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_connection_over_the_limit_is_told_to_slow_down() {
+        let blackhole = Blackhole::with_settings(Settings {
+            max_connections: Some(1),
+            ..Settings::default()
+        });
+
+        let first = blackhole.accept_connection(None);
+        let second = blackhole.accept_connection(None);
+        let accepted = first.handle(upload_part("payload")).await.unwrap();
+        let refused = second.handle(upload_part("payload")).await.unwrap();
+
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            String::from_utf8_lossy(&body_bytes(refused).await).contains("SlowDown"),
+            "expected a SlowDown error code",
+        );
+
+        // The refused body was drained but must not inflate the workload, since
+        // the client will send those bytes again.
+        let snapshot = blackhole.snapshot();
+        assert_eq!(snapshot.requests, 1);
+        assert_eq!(snapshot.object_bytes, 7);
+        assert_eq!(snapshot.connections_accepted, 2);
+        assert_eq!(snapshot.connections_rejected, 1);
+    }
+
+    #[tokio::test]
+    async fn a_fixed_delay_holds_the_response_back() {
+        let blackhole = Blackhole::with_settings(Settings {
+            timing: ResponseTiming {
+                fixed_delay: Duration::from_millis(60),
+                connection_bytes_per_second: None,
+            },
+            ..Settings::default()
+        });
+
+        let started = Instant::now();
+        let response = blackhole.handle(upload_part("payload")).await.unwrap();
+        let waited = started.elapsed();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            waited >= Duration::from_millis(50),
+            "waited only {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_bandwidth_cap_delays_by_the_body_size() {
+        let blackhole = Blackhole::with_settings(Settings {
+            timing: ResponseTiming {
+                fixed_delay: Duration::ZERO,
+                connection_bytes_per_second: Some(100),
+            },
+            ..Settings::default()
+        });
+
+        // Seven bytes at 100 bytes per second is 70 ms.
+        let started = Instant::now();
+        blackhole.handle(upload_part("payload")).await.unwrap();
+        let waited = started.elapsed();
+
+        assert!(
+            waited >= Duration::from_millis(60),
+            "waited only {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn management_requests_skip_the_delay() {
+        let blackhole = Blackhole::with_settings(Settings {
+            timing: ResponseTiming {
+                fixed_delay: Duration::from_secs(30),
+                connection_bytes_per_second: None,
+            },
+            ..Settings::default()
+        });
+
+        let request = Request::builder()
+            .uri("/_s3_blackhole/stats")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), blackhole.handle(request))
+            .await
+            .expect("statistics must stay answerable while uploads are delayed")
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn shards_keep_their_own_counters_and_request_ids() {
+        let blackhole = Blackhole::with_settings(Settings {
+            shards: 4,
+            ..Settings::default()
+        });
+        assert_eq!(blackhole.shards(), 4);
+
+        let mut etags = Vec::new();
+        for index in 0..4 {
+            let response = blackhole
+                .shard(index)
+                .handle(upload_part("payload"))
+                .await
+                .unwrap();
+            etags.push(
+                response
+                    .headers()
+                    .get(ETAG)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+
+        etags.sort();
+        etags.dedup();
+        assert_eq!(etags.len(), 4, "request ids must stay unique across shards");
+
+        let snapshot = blackhole.snapshot();
+        assert_eq!(snapshot.requests, 4);
+        assert_eq!(snapshot.object_bytes, 28);
+        assert_eq!(snapshot.shard_object_bytes, vec![7, 7, 7, 7]);
+    }
+
+    #[test]
+    fn a_connection_retires_after_its_request_limit() {
+        let blackhole = Blackhole::new();
+        let connection = blackhole.accept_connection(Some(2));
+
+        assert!(!connection.is_exhausted());
+        connection.requests.store(2, Ordering::Relaxed);
+        assert!(connection.is_exhausted());
+    }
+
+    #[test]
+    fn closing_a_connection_releases_its_slot() {
+        let blackhole = Blackhole::with_settings(Settings {
+            max_connections: Some(1),
+            ..Settings::default()
+        });
+
+        drop(blackhole.accept_connection(None));
+        let next = blackhole.accept_connection(None);
+
+        assert_eq!(next.admission, Admission::Accepted);
+        assert_eq!(blackhole.snapshot().connections_active, 1);
     }
 }

@@ -14,13 +14,18 @@ it for evaluating correctness or as a durability test.
 cargo run --release -- --listen 127.0.0.1:9000
 ```
 
-The default listen address is `127.0.0.1:9000`. On macOS, loopback listeners
-request a 128 KiB kernel receive buffer, which is faster than receive-window
-autotuning for large local uploads on the benchmarked host. Other platforms and
-non-loopback listeners retain the operating system default. Pass
-`--socket-receive-buffer-size 0` to retain the OS default explicitly, or pass
-another byte count to tune a particular network. The adaptive HTTP/1 connection
-buffer defaults to 4 MiB and can be changed with `--http-buffer-size`.
+The default listen address is `127.0.0.1:9000`.
+
+The adaptive HTTP/1 connection buffer defaults to 4 MiB and can be changed with
+`--http-buffer-size`. On macOS, loopback listeners request a 128 KiB kernel
+receive buffer, which is faster than receive-window autotuning for large local
+uploads on the benchmarked host. Other platforms and non-loopback listeners
+retain the operating system default; on Linux, setting
+`--socket-receive-buffer-size` turns off receive-window autotuning, so leaving
+it alone is usually faster. Pass `--socket-receive-buffer-size 0` to retain the
+OS default explicitly, or another byte count to tune a particular network.
+
+## Client configuration
 
 Configure clients for path-style addressing, any region, and arbitrary
 credentials. Signed requests are accepted, but their signatures are not
@@ -34,6 +39,58 @@ AWS_ACCESS_KEY_ID=blackhole AWS_SECRET_ACCESS_KEY=blackhole \
   --s3-bucket bench --s3-region us-east-1 \
   --s3-endpoint http://127.0.0.1:9000
 ```
+
+## Connection handling
+
+`--shards` sets how many accept threads run, each with its own listening socket
+and its own counters. It defaults to the number of cores available to the
+process. Every thread binds the same address with `SO_REUSEPORT`, so the kernel
+picks a thread for each new connection and keeps that connection there for its
+whole life.
+
+One connection is therefore served by one core, and aggregate throughput comes
+from opening many connections rather than from a few fast ones. That matches a
+real cluster, where each connection is handled start to finish by a single
+protocol server. A single-threaded sink instead reports that a small connection
+pool is best, which is the opposite of what a client should do against real
+storage.
+
+Repeat `--listen` to bind several addresses or ports at once:
+
+```console
+cargo run --release -- --listen 0.0.0.0:9000 --listen 0.0.0.0:9001
+```
+
+A client handed the whole set has to spread its connections the way it would
+across a pool of storage endpoints, rather than being given one address and
+never having to choose.
+
+## Imitating a real server
+
+A pure sink answers as soon as it has read the body. A real object store
+answers a part only once the data is safe, so its acknowledgements are both
+delayed and rate limited, and it retires connections rather than holding them
+open forever. These settings add that back:
+
+| Setting | Effect |
+| --- | --- |
+| `--response-delay-ms` | Holds every S3 response back by a fixed time |
+| `--connection-bytes-per-second` | Caps how fast one connection is answered |
+| `--max-connections` | Answers `SlowDown` on connections past the limit |
+| `--max-requests-per-connection` | Closes a connection after that many requests |
+| `--idle-timeout` | Closes a connection that waits too long for a request |
+
+All of them are off by default, which keeps the sink an upper bound. Turning
+them on shows whether a client keeps enough uploads in flight to cover
+acknowledge latency, and whether it handles a closed connection and a
+`SlowDown` retry.
+
+The bandwidth cap works by delaying the response rather than by reading the
+socket more slowly, so a client sees the throughput limit but not the exact TCP
+backpressure real storage would produce. Connections past `--max-connections`
+are drained but left out of the workload counters, because the client is being
+told to send those bytes again. A connection that starts over the limit stays
+over it until the client closes and reconnects.
 
 Inspect counters while the server is running:
 
@@ -76,6 +133,12 @@ with a missing, duplicate, or invalid decoded length is drained and rejected.
 Responses are sent only after their request bodies have been consumed.
 Management request bodies are drained but excluded from workload counters.
 
+`shard_object_bytes` reports object bytes per accept thread. A run where a few
+shards hold most of the bytes means the kernel put the connections on few
+threads, which caps throughput the same way an unbalanced endpoint pool caps a
+real cluster. `connections_rejected` counts connections that were answered with
+`SlowDown`.
+
 A reset starts a new measurement generation. Requests that were already in
 flight are excluded even if they complete afterward. `object_gib_per_second`
 uses the interval from when the server starts receiving the first non-empty
@@ -89,6 +152,12 @@ and server receive overhead. It excludes storage, replication, encryption at
 rest, and durability. On a single machine the client and server still compete
 for CPU and memory bandwidth; use separate machines or reserved CPU cores when
 that distinction matters.
+
+Measure the network path before measuring the server. `iperf3` between the same
+two hosts gives the rate the server cannot exceed, and a single `iperf3` stream
+gives the rate one connection cannot exceed. Comparing those two numbers against
+this server's tells you whether a result is limited by the network, by one core,
+or by the client. Without them a throughput figure says very little.
 
 Dated, machine-specific ceiling measurements are recorded in
 [`BENCHMARKS.md`](BENCHMARKS.md).

@@ -5,15 +5,17 @@
 use std::error::Error;
 use std::io;
 use std::net::SocketAddr;
+use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
 use hyper::Request;
 use hyper::body::Incoming;
+use hyper::header::{CONNECTION, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use s3_blackhole::Blackhole;
+use s3_blackhole::{Blackhole, Connection, ResponseTiming, Settings};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -30,9 +32,18 @@ const LOOPBACK_RECEIVE_BUFFER_SIZE: usize = 128 * 1024;
     about = "Receive S3 writes, count their bytes, and discard their contents"
 )]
 struct Args {
-    /// Address on which to accept HTTP connections.
-    #[arg(long, default_value = "127.0.0.1:9000")]
-    listen: SocketAddr,
+    /// Address on which to accept HTTP connections. Repeat for several
+    /// addresses, which stands in for a pool of storage endpoints.
+    #[arg(long, default_values_t = [SocketAddr::from(([127, 0, 0, 1], 9000))])]
+    listen: Vec<SocketAddr>,
+
+    /// Accept threads, each with its own listening socket and counters.
+    ///
+    /// The kernel sends each connection to one thread and keeps it there, so a
+    /// single connection is served by one core for its whole life. Defaults to
+    /// the number of cores available to the process.
+    #[arg(long)]
+    shards: Option<usize>,
 
     /// Kernel listen backlog. AWS CRT clients may open large connection pools.
     #[arg(long, default_value_t = 1024)]
@@ -45,9 +56,37 @@ struct Args {
     /// Kernel receive buffer in bytes; zero retains the OS default.
     ///
     /// Defaults to 128 KiB for macOS loopback listeners and the OS default
-    /// otherwise.
+    /// otherwise. On Linux, setting this turns off receive-window autotuning,
+    /// so leaving it alone is usually faster.
     #[arg(long)]
     socket_receive_buffer_size: Option<usize>,
+
+    /// Milliseconds to hold every S3 response back.
+    ///
+    /// A real object store answers a part only once the data is safe. Adding
+    /// that latency here shows whether a client keeps enough uploads in
+    /// flight to cover it.
+    #[arg(long, default_value_t = 0.0)]
+    response_delay_ms: f64,
+
+    /// Bytes per second each connection is allowed to be answered at.
+    ///
+    /// One connection to a real cluster is served by one protocol server, so
+    /// its throughput is capped well below the whole cluster's.
+    #[arg(long)]
+    connection_bytes_per_second: Option<u64>,
+
+    /// Connections served at once before further ones are told to slow down.
+    #[arg(long)]
+    max_connections: Option<u64>,
+
+    /// Requests to serve on one connection before closing it.
+    #[arg(long)]
+    max_requests_per_connection: Option<u64>,
+
+    /// Seconds an idle connection may stay open waiting for a request.
+    #[arg(long)]
+    idle_timeout: Option<u64>,
 
     /// Suppress non-JSON diagnostic messages.
     #[arg(long)]
@@ -62,13 +101,17 @@ struct Args {
     shutdown_timeout: u64,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::parse();
-    LocalSet::new().run_until(run(args)).await
+#[derive(Clone, Copy)]
+struct ConnectionLimits {
+    http_buffer_size: usize,
+    max_requests_per_connection: Option<u64>,
+    idle_timeout: Option<Duration>,
+    shutdown_timeout: Duration,
+    quiet: bool,
 }
 
-async fn run(args: Args) -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = Args::parse();
     let backlog = i32::try_from(args.backlog)
         .ok()
         .filter(|value| *value > 0)
@@ -76,90 +119,82 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     if args.http_buffer_size < MINIMUM_HTTP_BUFFER_SIZE {
         return Err("--http-buffer-size must be at least 8192".into());
     }
-    let socket_receive_buffer_size =
-        effective_receive_buffer_size(args.listen, args.socket_receive_buffer_size);
-    let listener = bind(args.listen, backlog, socket_receive_buffer_size)?;
-    let listen_address = listener.local_addr()?;
-    let blackhole = Blackhole::new();
+    if !args.response_delay_ms.is_finite() || args.response_delay_ms < 0.0 {
+        return Err("--response-delay-ms must be zero or more".into());
+    }
+    if args.listen.is_empty() {
+        return Err("--listen requires at least one address".into());
+    }
+
+    let shards = match args.shards {
+        Some(0) => return Err("--shards must be at least 1".into()),
+        Some(shards) => shards,
+        None => thread::available_parallelism().map_or(1, Into::into),
+    };
+    let blackhole = Blackhole::with_settings(Settings {
+        shards,
+        timing: ResponseTiming {
+            fixed_delay: Duration::from_secs_f64(args.response_delay_ms / 1000.0),
+            connection_bytes_per_second: args.connection_bytes_per_second,
+        },
+        max_connections: args.max_connections,
+    });
+
+    // Bind every socket up front so an address in use fails startup rather
+    // than one accept thread.
+    let mut shard_sockets = Vec::with_capacity(shards);
+    for _ in 0..shards {
+        let mut sockets = Vec::with_capacity(args.listen.len());
+        for address in &args.listen {
+            let receive_buffer =
+                effective_receive_buffer_size(*address, args.socket_receive_buffer_size);
+            sockets.push(bind(*address, backlog, receive_buffer)?);
+        }
+        shard_sockets.push(sockets);
+    }
 
     if !args.quiet {
-        eprintln!("s3-blackhole listening on http://{listen_address}");
-        eprintln!("all uploaded object data will be discarded");
-        eprintln!("statistics: http://{listen_address}/_s3_blackhole/stats");
+        for address in &args.listen {
+            eprintln!("s3-blackhole listening on http://{address}");
+        }
+        eprintln!("{shards} accept threads; all uploaded object data will be discarded");
+        eprintln!("statistics: http://{}/_s3_blackhole/stats", args.listen[0]);
     }
 
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
+    let limits = ConnectionLimits {
+        http_buffer_size: args.http_buffer_size,
+        max_requests_per_connection: args.max_requests_per_connection,
+        idle_timeout: args.idle_timeout.map(Duration::from_secs),
+        shutdown_timeout: Duration::from_secs(args.shutdown_timeout),
+        quiet: args.quiet,
+    };
     let (shutdown_sender, _) = watch::channel(false);
-    let mut connections = JoinSet::new();
-
-    let shutdown_result = loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) => {
-                        if !args.quiet {
-                            eprintln!("accept error: {error}; retrying");
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                let connection = ActiveConnection::new(blackhole.clone());
-                if let Err(error) = stream.set_nodelay(true) {
-                    if !args.quiet {
-                        eprintln!("connection setup error: {error}");
-                    }
-                    continue;
-                }
-
-                let handler_state = blackhole.clone();
-                let shutdown = shutdown_sender.subscribe();
-                let http_buffer_size = args.http_buffer_size;
-                connections.spawn_local(async move {
-                    let _connection = connection;
-                    serve_connection(stream, handler_state, shutdown, http_buffer_size).await
-                });
-            }
-            completed = connections.join_next(), if !connections.is_empty() => {
-                if let Some(completed) = completed {
-                    report_connection_result(completed, args.quiet);
-                }
-            }
-            signal = &mut shutdown => {
-                break signal;
-            }
-        }
-    };
-
-    drop(listener);
-    let _ = shutdown_sender.send(true);
-    let graceful_shutdown = async {
-        while let Some(completed) = connections.join_next().await {
-            report_connection_result(completed, args.quiet);
-        }
-    };
-    if tokio::time::timeout(
-        Duration::from_secs(args.shutdown_timeout),
-        graceful_shutdown,
-    )
-    .await
-    .is_err()
-    {
-        if !args.quiet {
-            eprintln!(
-                "graceful shutdown timed out after {}s; closing remaining connections",
-                args.shutdown_timeout
-            );
-        }
-        connections.abort_all();
-        while let Some(completed) = connections.join_next().await {
-            report_connection_result(completed, args.quiet);
-        }
+    let mut threads = Vec::with_capacity(shards);
+    for (index, sockets) in shard_sockets.into_iter().enumerate() {
+        let blackhole = blackhole.shard(index);
+        let shutdown = shutdown_sender.subscribe();
+        threads.push(
+            thread::Builder::new()
+                .name(format!("blackhole-{index}"))
+                .spawn(move || run_shard(sockets, blackhole, shutdown, limits))?,
+        );
     }
 
-    shutdown_result?;
+    let signal = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(shutdown_signal());
+    let _ = shutdown_sender.send(true);
+    for thread in threads {
+        match thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if !args.quiet => eprintln!("accept thread error: {error}"),
+            Ok(Err(_)) => {}
+            Err(_) if !args.quiet => eprintln!("accept thread panicked"),
+            Err(_) => {}
+        }
+    }
+    signal?;
 
     let snapshot = blackhole.snapshot();
     if args.json {
@@ -177,45 +212,132 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-struct ActiveConnection(Blackhole);
-
-impl ActiveConnection {
-    fn new(blackhole: Blackhole) -> Self {
-        blackhole.connection_opened();
-        Self(blackhole)
-    }
+fn run_shard(
+    sockets: Vec<std::net::TcpListener>,
+    blackhole: Blackhole,
+    shutdown: watch::Receiver<bool>,
+    limits: ConnectionLimits,
+) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let local = LocalSet::new();
+    runtime.block_on(local.run_until(async move {
+        let mut listeners = JoinSet::new();
+        for socket in sockets {
+            let listener = TcpListener::from_std(socket)?;
+            let blackhole = blackhole.clone();
+            let shutdown = shutdown.clone();
+            listeners.spawn_local(accept_loop(listener, blackhole, shutdown, limits));
+        }
+        while let Some(finished) = listeners.join_next().await {
+            if let Ok(Err(error)) = finished {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }))
 }
 
-impl Drop for ActiveConnection {
-    fn drop(&mut self) {
-        self.0.connection_closed();
+async fn accept_loop(
+    listener: TcpListener,
+    blackhole: Blackhole,
+    mut shutdown: watch::Receiver<bool>,
+    limits: ConnectionLimits,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        if !limits.quiet {
+                            eprintln!("accept error: {error}; retrying");
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                if let Err(error) = stream.set_nodelay(true) {
+                    if !limits.quiet {
+                        eprintln!("connection setup error: {error}");
+                    }
+                    continue;
+                }
+
+                let connection = blackhole.accept_connection(limits.max_requests_per_connection);
+                let shutdown = shutdown.clone();
+                connections.spawn_local(async move {
+                    serve_connection(stream, connection, shutdown, limits).await
+                });
+            }
+            completed = connections.join_next(), if !connections.is_empty() => {
+                if let Some(completed) = completed {
+                    report_connection_result(completed, limits.quiet);
+                }
+            }
+            _ = shutdown.changed() => break,
+        }
     }
+
+    drop(listener);
+    let drain = async {
+        while let Some(completed) = connections.join_next().await {
+            report_connection_result(completed, limits.quiet);
+        }
+    };
+    if tokio::time::timeout(limits.shutdown_timeout, drain)
+        .await
+        .is_err()
+    {
+        connections.abort_all();
+        while let Some(completed) = connections.join_next().await {
+            report_connection_result(completed, limits.quiet);
+        }
+    }
+    Ok(())
 }
 
 async fn serve_connection<I>(
     stream: I,
-    blackhole: Blackhole,
+    connection: Connection,
     mut shutdown: watch::Receiver<bool>,
-    http_buffer_size: usize,
+    limits: ConnectionLimits,
 ) -> Result<(), hyper::Error>
 where
     I: AsyncRead + AsyncWrite + Unpin,
 {
     let io = TokioIo::new(stream);
+    let connection = std::rc::Rc::new(connection);
     let service = service_fn(move |request: Request<Incoming>| {
-        let blackhole = blackhole.clone();
-        async move { blackhole.handle(request).await }
+        let connection = std::rc::Rc::clone(&connection);
+        async move {
+            let mut response = connection.handle(request).await?;
+            if connection.is_exhausted() {
+                response
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
+            Ok::<_, std::convert::Infallible>(response)
+        }
     });
     let mut builder = http1::Builder::new();
-    builder.keep_alive(true).max_buf_size(http_buffer_size);
-    let connection = builder.serve_connection(io, service);
-    tokio::pin!(connection);
+    builder
+        .keep_alive(true)
+        .max_buf_size(limits.http_buffer_size);
+    if let Some(idle_timeout) = limits.idle_timeout {
+        builder.header_read_timeout(idle_timeout);
+    }
+    let served = builder.serve_connection(io, service);
+    tokio::pin!(served);
 
     tokio::select! {
-        result = &mut connection => result,
+        result = &mut served => result,
         _ = shutdown.changed() => {
-            connection.as_mut().graceful_shutdown();
-            connection.await
+            served.as_mut().graceful_shutdown();
+            served.await
         }
     }
 }
@@ -265,20 +387,23 @@ fn bind(
     address: SocketAddr,
     backlog: i32,
     socket_receive_buffer_size: Option<usize>,
-) -> io::Result<TcpListener> {
+) -> io::Result<std::net::TcpListener> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
     socket.set_reuse_address(true)?;
+    // Every accept thread binds the same address; the kernel then keeps each
+    // connection on the thread it first landed on.
+    socket.set_reuse_port(true)?;
     if let Some(size) = socket_receive_buffer_size {
         socket.set_recv_buffer_size(size)?;
     }
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     socket.listen(backlog)?;
-    TcpListener::from_std(socket.into())
+    Ok(socket.into())
 }
 
 #[cfg(test)]
@@ -287,15 +412,48 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn test_limits() -> ConnectionLimits {
+        ConnectionLimits {
+            http_buffer_size: DEFAULT_HTTP_BUFFER_SIZE,
+            max_requests_per_connection: None,
+            idle_timeout: None,
+            shutdown_timeout: Duration::from_secs(30),
+            quiet: true,
+        }
+    }
+
     #[test]
     fn command_line_defaults_select_throughput_tuning() {
         let args = Args::try_parse_from(["s3-blackhole"]).unwrap();
 
         assert_eq!(args.http_buffer_size, DEFAULT_HTTP_BUFFER_SIZE);
         assert_eq!(args.socket_receive_buffer_size, None);
+        assert_eq!(args.listen.len(), 1);
+        assert_eq!(args.shards, None);
+        assert_eq!(args.max_connections, None);
         assert_eq!(
-            effective_receive_buffer_size(args.listen, args.socket_receive_buffer_size),
+            effective_receive_buffer_size(args.listen[0], args.socket_receive_buffer_size),
             cfg!(target_os = "macos").then_some(LOOPBACK_RECEIVE_BUFFER_SIZE),
+        );
+    }
+
+    #[test]
+    fn several_listen_addresses_stand_in_for_an_endpoint_pool() {
+        let args = Args::try_parse_from([
+            "s3-blackhole",
+            "--listen",
+            "127.0.0.1:9000",
+            "--listen",
+            "127.0.0.1:9001",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            args.listen,
+            [
+                SocketAddr::from(([127, 0, 0, 1], 9000)),
+                SocketAddr::from(([127, 0, 0, 1], 9001)),
+            ],
         );
     }
 
@@ -317,19 +475,13 @@ mod tests {
     }
 
     #[test]
-    fn active_connection_tracks_its_lifetime() {
-        let blackhole = Blackhole::new();
+    fn every_accept_thread_can_bind_the_same_address() {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let first = bind(address, 128, None).unwrap();
+        let bound = first.local_addr().unwrap();
 
-        {
-            let _connection = ActiveConnection::new(blackhole.clone());
-            let snapshot = blackhole.snapshot();
-            assert_eq!(snapshot.connections_accepted, 1);
-            assert_eq!(snapshot.connections_active, 1);
-        }
-
-        let snapshot = blackhole.snapshot();
-        assert_eq!(snapshot.connections_accepted, 1);
-        assert_eq!(snapshot.connections_active, 0);
+        let second = bind(bound, 128, None).unwrap();
+        assert_eq!(second.local_addr().unwrap(), bound);
     }
 
     #[tokio::test]
@@ -337,39 +489,78 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(4096);
         let blackhole = Blackhole::new();
         let (shutdown_sender, shutdown) = watch::channel(false);
-        let connection = tokio::spawn(serve_connection(
+        let tasks = tokio::task::LocalSet::new();
+        let connection = blackhole.accept_connection(None);
+        let task = tasks.spawn_local(serve_connection(
             server,
-            blackhole.clone(),
+            connection,
             shutdown,
-            DEFAULT_HTTP_BUFFER_SIZE,
+            test_limits(),
         ));
 
-        client
-            .write_all(
-                b"PUT /bench/object HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\n\r\npay",
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while blackhole.snapshot().requests == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        tasks
+            .run_until(async {
+                client
+                    .write_all(
+                        b"PUT /bench/object HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\n\r\npay",
+                    )
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while blackhole.snapshot().requests == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
 
-        shutdown_sender.send(true).unwrap();
-        client.write_all(b"load").await.unwrap();
-        let mut response = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
+                shutdown_sender.send(true).unwrap();
+                client.write_all(b"load").await.unwrap();
+                let mut response = Vec::new();
+                tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response))
+                    .await
+                    .unwrap()
+                    .unwrap();
 
-        connection.await.unwrap().unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+                task.await.unwrap().unwrap();
+                assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            })
+            .await;
+
         let snapshot = blackhole.snapshot();
         assert_eq!(snapshot.requests, 1);
         assert_eq!(snapshot.object_bytes, 7);
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_connection_is_closed() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let blackhole = Blackhole::new();
+        let (_shutdown_sender, shutdown) = watch::channel(false);
+        let mut limits = test_limits();
+        limits.max_requests_per_connection = Some(1);
+        let tasks = tokio::task::LocalSet::new();
+        let connection = blackhole.accept_connection(limits.max_requests_per_connection);
+        let task = tasks.spawn_local(serve_connection(server, connection, shutdown, limits));
+
+        tasks
+            .run_until(async {
+                client
+                    .write_all(
+                        b"PUT /bench/object HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc",
+                    )
+                    .await
+                    .unwrap();
+                let mut response = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.await.unwrap().unwrap();
+
+                let text = String::from_utf8_lossy(&response).to_ascii_lowercase();
+                assert!(text.contains("connection: close"), "{text}");
+            })
+            .await;
     }
 }
